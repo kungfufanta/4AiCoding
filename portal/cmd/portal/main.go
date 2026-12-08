@@ -35,6 +35,7 @@ import (
 	"github.com/tastyeffectco/sandboxd/portal/internal/ratelimit"
 	"github.com/tastyeffectco/sandboxd/portal/internal/sandboxd"
 	"github.com/tastyeffectco/sandboxd/portal/internal/session"
+	"github.com/tastyeffectco/sandboxd/portal/internal/tenants"
 	"github.com/tastyeffectco/sandboxd/portal/internal/webfs"
 )
 
@@ -85,6 +86,17 @@ func run() error {
 			return fmt.Errorf("bootstrap password login: %w", err)
 		}
 		bootstrapAdminID = id
+		// R1 (RLS plan §4.1): seed the single platform org and
+		// converge the bootstrap admin's owner seat. Data-backed
+		// platform roles (app_platform_role) read membership from
+		// this org, so without it no /api/platform/* or
+		// /api/admin/llm/* call can pass. Owner-login pool: RLS
+		// does not apply, the same way migrations run.
+		if _, err := tenants.EnsurePlatformOrg(ctx, adminPool, log,
+			cfg.PlatformOrgSlug, cfg.PlatformOrgName, bootstrapAdminID); err != nil {
+			adminPool.Close()
+			return fmt.Errorf("ensure platform org: %w", err)
+		}
 	} else if err := passwordauth.DisableAll(ctx, adminPool, log); err != nil {
 		adminPool.Close()
 		return fmt.Errorf("disable password login: %w", err)
