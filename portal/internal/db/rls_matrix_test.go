@@ -26,6 +26,7 @@ package db
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -48,10 +49,12 @@ func isInsufficientPrivilege(err error) bool {
 	return false
 }
 
-// ensureBootstrapLogin inserts a password_logins row for userID so the
-// R0 app_platform_role() (which reads password_logins) returns
-// 'admin' for that user. Runs as portal_app (0003 grants
-// SELECT/INSERT/UPDATE/DELETE on password_logins). The hash is a
+// ensureBootstrapLogin inserts a password_logins row for userID.
+// R0's app_platform_role() read password_logins; since 0013 the role
+// lives in the platform org, so this helper only feeds tests that
+// need the login row itself (the R0 shortcut must no longer grant
+// platform powers — asserted in rls_r1_platform_test.go). Runs as
+// portal_app (0003 grants on password_logins). The hash is a
 // placeholder — these tests only exercise RLS, not password verify.
 func ensureBootstrapLogin(t *testing.T, ctx context.Context, pool *pgxpool.Pool, userID string) {
 	t.Helper()
@@ -192,10 +195,11 @@ func TestRLSHardeningL1ToL4(t *testing.T) {
 }
 
 // TestRLSHardeningL4BootstrapAdmin verifies the L4 fix doesn't break
-// the legitimate bootstrap-admin path: a user with a password_logins
-// row (the R0 bootstrap admin) can still insert a platform connection
-// when app.org_id is empty. The plan calls this out as the "bản tạm"
-// (temporary) — R1 replaces it with membership in the platform org.
+// the legitimate bootstrap-admin path. R0 gated on a password_logins
+// row; R1 (0013) replaced that with membership in the platform org —
+// EnsurePlatformOrg makes the bootstrap admin the platform owner, and
+// app_platform_can('admin') lets them write platform connections in
+// platform mode (app.org_id empty).
 func TestRLSHardeningL4BootstrapAdmin(t *testing.T) {
 	ctx := context.Background()
 	pool := appPool(t)
@@ -208,11 +212,23 @@ func TestRLSHardeningL4BootstrapAdmin(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	ensureBootstrapLogin(t, ctx, pool, adminID)
+	// Boot path (main.go): EnsurePlatformOrg converges the bootstrap
+	// admin into the platform org as its owner. The R0 shortcut (a
+	// password_logins row) no longer grants anything — see
+	// TestR1PlatformModelConnectionsLadder.
+	ownerPool, err := Open(ctx, slog.Default(), testURL(t), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ownerPool.Close()
+	if _, err := tenants.EnsurePlatformOrg(ctx, ownerPool, slog.Default(),
+		"rls-platform-boot", "Platform Org (boot)", adminID); err != nil {
+		t.Fatalf("EnsurePlatformOrg: %v", err)
+	}
 
 	ctxAdmin := WithUserID(ctx, adminID)
 	connName := "rls-platform-" + adminID[:8]
-	err := WithTx(ctxAdmin, pool, func(tx Tx) error {
+	err = WithPlatform(ctxAdmin, pool, func(tx Tx) error {
 		_, err := tx.Exec(ctx, `
 			INSERT INTO model_connections
 			    (org_id, name, protocol, flavor, base_url, default_model,
@@ -228,7 +244,7 @@ func TestRLSHardeningL4BootstrapAdmin(t *testing.T) {
 	// Cleanup: the DELETE arm also requires the platform role, so this
 	// doubles as a check that the bootstrap admin can remove a platform
 	// row.
-	if err := WithTx(ctxAdmin, pool, func(tx Tx) error {
+	if err := WithPlatform(ctxAdmin, pool, func(tx Tx) error {
 		_, err := tx.Exec(ctx, `DELETE FROM model_connections WHERE name = $1`, connName)
 		return err
 	}); err != nil {
@@ -237,9 +253,10 @@ func TestRLSHardeningL4BootstrapAdmin(t *testing.T) {
 }
 
 // TestRLSHardeningOrgDeleteBlocked ensures portal_app cannot DROP an
-// org row (R0: only the table owner / login migration can). This is
-// the `orgs_delete USING (false)` policy: no rows are visible to
-// DELETE, so the statement affects 0 rows rather than raising.
+// org row unless the platform owner asks for it (R1 0013: orgs_delete
+// = app_platform_can('owner'); R0 used USING (false)). userA is a
+// customer-org owner with no platform seat, so no rows are visible to
+// DELETE and the statement affects 0 rows rather than raising.
 func TestRLSHardeningOrgDeleteBlocked(t *testing.T) {
 	ctx := context.Background()
 	pool := appPool(t)
