@@ -62,6 +62,15 @@ type Config struct {
 	// served. Derived from AdminPassword != "-".
 	PasswordLogin bool
 
+	// Platform org (RLS plan §4.1, §7 R1): exactly one org with
+	// kind='platform' exists; its members are the platform staff.
+	// EnsurePlatformOrg seeds it at boot and assigns the bootstrap
+	// admin as owner. PlatformOrgSlug is PORTAL_PLATFORM_ORG_SLUG
+	// (default "devhub"); PlatformOrgName is
+	// PORTAL_PLATFORM_ORG_NAME (default "Devhub Solutions").
+	PlatformOrgSlug string
+	PlatformOrgName string
+
 	// Platform LLM connection for the Chat page (AGENT_PLAN 5.2.1:
 	// WebHub glm-4.6 is the free default). The chat routes answer
 	// 503 chat_not_configured until an API key is set; A2 replaces
@@ -146,6 +155,10 @@ func Parse(getenv func(string) string) (Config, error) {
 	// open door (it was admin/admin123 before P0).
 	cfg.AdminUsername = firstNonEmpty(strings.TrimSpace(getenv("PORTAL_ADMIN_USERNAME")), "admin")
 	cfg.AdminEmail = firstNonEmpty(strings.TrimSpace(getenv("PORTAL_ADMIN_EMAIL")), "admin@portal.local")
+	// Platform org identity (RLS plan §4.1): defaults match the plan
+	// (slug devhub, name Devhub Solutions).
+	cfg.PlatformOrgSlug = firstNonEmpty(strings.TrimSpace(getenv("PORTAL_PLATFORM_ORG_SLUG")), "devhub")
+	cfg.PlatformOrgName = firstNonEmpty(strings.TrimSpace(getenv("PORTAL_PLATFORM_ORG_NAME")), "Devhub Solutions")
 	switch pw := getenv("PORTAL_ADMIN_PASSWORD"); pw {
 	case "", "-":
 		cfg.AdminPassword, cfg.PasswordLogin = "", false

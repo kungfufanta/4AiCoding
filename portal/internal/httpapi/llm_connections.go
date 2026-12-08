@@ -61,7 +61,7 @@ func (s *Server) handleListLLMConnections(w http.ResponseWriter, r *http.Request
 	orgID := r.PathValue("orgID") // "" for platform
 	platformAdmin := orgID == ""
 	if platformAdmin {
-		if !s.requirePlatformAdmin(w, r) {
+		if !s.requirePlatform(w, r, PlatformNeedAdmin) {
 			return
 		}
 	} else {
@@ -85,7 +85,7 @@ func (s *Server) handleCreateLLMConnection(w http.ResponseWriter, r *http.Reques
 	platformAdmin := orgID == ""
 	actorID := db.UserID(r.Context())
 	if platformAdmin {
-		if !s.requirePlatformAdmin(w, r) {
+		if !s.requirePlatform(w, r, PlatformNeedAdmin) {
 			return
 		}
 	} else {
@@ -132,7 +132,7 @@ func (s *Server) handleUpdateLLMConnection(w http.ResponseWriter, r *http.Reques
 	cid := r.PathValue("cid")
 	platformAdmin := orgID == ""
 	if platformAdmin {
-		if !s.requirePlatformAdmin(w, r) {
+		if !s.requirePlatform(w, r, PlatformNeedAdmin) {
 			return
 		}
 	} else {
@@ -177,7 +177,7 @@ func (s *Server) handleDeleteLLMConnection(w http.ResponseWriter, r *http.Reques
 	cid := r.PathValue("cid")
 	platformAdmin := orgID == ""
 	if platformAdmin {
-		if !s.requirePlatformAdmin(w, r) {
+		if !s.requirePlatform(w, r, PlatformNeedAdmin) {
 			return
 		}
 	} else {
@@ -216,7 +216,7 @@ func (s *Server) handleTestLLMConnection(w http.ResponseWriter, r *http.Request)
 	cid := r.PathValue("cid")
 	platformAdmin := orgID == ""
 	if platformAdmin {
-		if !s.requirePlatformAdmin(w, r) {
+		if !s.requirePlatform(w, r, PlatformNeedAdmin) {
 			return
 		}
 	} else {
@@ -245,7 +245,7 @@ func (s *Server) handleListLLMModels(w http.ResponseWriter, r *http.Request) {
 	cid := r.PathValue("cid")
 	platformAdmin := orgID == ""
 	if platformAdmin {
-		if !s.requirePlatformAdmin(w, r) {
+		if !s.requirePlatform(w, r, PlatformNeedAdmin) {
 			return
 		}
 	} else {
@@ -276,27 +276,11 @@ func (s *Server) handleListLLMModels(w http.ResponseWriter, r *http.Request) {
 
 // --- helpers ---------------------------------------------------------
 
-// requirePlatformAdmin gates the /api/admin/* routes. The current
-// implementation uses the bootstrap-admin model: any signed-in user
-// who is a member of the platform-admin org (a future flag) passes.
-// Until that flag exists, only the bootstrap admin (password login)
-// is a platform admin — detected by the session user being the
-// bootstrap admin id stored in config.
-func (s *Server) requirePlatformAdmin(w http.ResponseWriter, r *http.Request) bool {
-	if !s.PlatformAdminEnabled {
-		writeErr(w, http.StatusForbidden, "forbidden", "platform admin endpoints are not enabled")
-		return false
-	}
-	// The bootstrap admin is the only platform admin for now. A2
-	// will add a platform_admins table later; until then, the
-	// session user must be the bootstrap admin.
-	userID := db.UserID(r.Context())
-	if userID == "" || userID != s.BootstrapAdminID {
-		writeErr(w, http.StatusForbidden, "forbidden", "platform admin only")
-		return false
-	}
-	return true
-}
+// Platform gating lives in platform.go: requirePlatform(w, r, need)
+// reads the caller's role in the platform org (app_platform_role,
+// migration 0013) instead of the R0 bootstrap-admin comparison. The
+// bootstrap admin keeps access because EnsurePlatformOrg makes them
+// the platform owner at boot.
 
 // llmHTTPFor returns the HTTP client for calls to a connection's
 // base_url. Org connections (connOrgID != "") point at a URL an org
@@ -642,16 +626,16 @@ func validateLLMConnection(w http.ResponseWriter, b *llmConnectionJSON, platform
 }
 
 // withLLMTx runs fn in a transaction scoped to orgID. When orgID is
-// "" (platform), the transaction does NOT set app.org_id, so the RLS
-// policy `org_id IS NULL OR org_id = app.org_id` exposes the platform
-// rows (org_id IS NULL branch) to the platform admin. When orgID is
-// non-empty, it runs as a normal org-scoped transaction (RLS hides
-// other orgs' rows).
+// "" (platform), the transaction runs in platform mode (db.WithPlatform:
+// app.org_id empty + app.user_id set) so the 0013 policies let staff
+// with app_platform_can('admin') read and write the platform rows
+// (org_id IS NULL). When orgID is non-empty, it runs as a normal
+// org-scoped transaction (RLS hides other orgs' rows).
 func (s *Server) withLLMTx(ctx context.Context, orgID string, fn func(db.Tx) error) error {
 	if orgID == "" {
-		// Explicitly no org: the 0009 policies only allow writes to
-		// platform rows when app.org_id is empty.
-		return db.WithTx(db.WithOrgID(ctx, ""), s.Pool, fn)
+		// Platform mode: empty app.org_id + app.user_id; the 0013
+		// policies gate platform-row writes with app_platform_can.
+		return db.WithPlatform(ctx, s.Pool, fn)
 	}
 	return db.WithOrg(ctx, s.Pool, orgID, fn)
 }

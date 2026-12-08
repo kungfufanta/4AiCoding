@@ -114,6 +114,30 @@ func WithOrg(ctx context.Context, pool *pgxpool.Pool, orgID string, fn func(pgx.
 	return tx.Commit(ctx)
 }
 
+// WithPlatform runs fn in a transaction with app.org_id EMPTY and
+// app.user_id set (RLS plan §6): the "platform mode" a platform staff
+// member works in. Platform-write policies — model_connections
+// org_id NULL rows, /api/platform/* routes — check
+// app_platform_can(need), which requires an empty app.org_id; withOrg
+// contexts (app.org_id set) never satisfy it, so a staff member
+// acting inside a customer org stays limited like any other user.
+// Named separately from WithTx so platform handlers cannot reach the
+// bare WithTx by accident.
+func WithPlatform(ctx context.Context, pool *pgxpool.Pool, fn func(pgx.Tx) error) error {
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := setGUCs(ctx, tx, "", UserID(ctx)); err != nil {
+		return err
+	}
+	if err := fn(tx); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
 // BootstrapTx runs fn in a transaction scoped to a brand-new org:
 // used by first login, where the org row does not exist yet and the
 // caller supplies the freshly generated org id (RLS passes because
