@@ -70,14 +70,16 @@ type Server struct {
 	// = default with a 10s timeout. Tests override it to point at a
 	// fake httptest.Server.
 	LLMHTTP *http.Client
-	// PlatformAdminEnabled gates the /api/admin/llm/* routes. When
-	// false, those routes answer 403. The bootstrap admin (password
-	// login) is the only platform admin until a platform_admins table
-	// is added.
+	// PlatformAdminEnabled gates the platform surface
+	// (/api/admin/llm/*, /api/platform/*). When false those routes
+	// answer 403. R1: the role check itself is data-backed —
+	// requirePlatform reads the caller's membership in the platform
+	// org via app_platform_role (migration 0013).
 	PlatformAdminEnabled bool
 	// BootstrapAdminID is the user id of the bootstrap admin (from
-	// passwordauth). requirePlatformAdmin checks the session user id
-	// against this.
+	// passwordauth). Since R1 the platform gate no longer reads it
+	// (the platform org membership decides); kept for diagnostics
+	// until R5 removes it (RLS plan §7 R5).
 	BootstrapAdminID string
 	// Sandboxd is the gateway client for the S3 surface; nil disables
 	// /v1/sandboxes* (503) and the BFF Sandboxes page reports
@@ -271,12 +273,21 @@ func (s *Server) Handler() *http.ServeMux {
 	// A2: LLM model connections. Platform admin manages the platform
 	// defaults; org owner/admin manages org connections + BYO key.
 	// Members read; the Chat page resolves the effective connection.
+	// R1: the platform surface is gated by the caller's role in the
+	// platform org (requirePlatform), not by the bootstrap admin id.
 	mux.Handle("GET /api/admin/llm/connections", s.withSession(http.HandlerFunc(s.handleListLLMConnections)))
 	mux.Handle("POST /api/admin/llm/connections", s.withSession(http.HandlerFunc(s.handleCreateLLMConnection)))
 	mux.Handle("PATCH /api/admin/llm/connections/{cid}", s.withSession(http.HandlerFunc(s.handleUpdateLLMConnection)))
 	mux.Handle("DELETE /api/admin/llm/connections/{cid}", s.withSession(http.HandlerFunc(s.handleDeleteLLMConnection)))
 	mux.Handle("POST /api/admin/llm/connections/{cid}/test", s.withSession(http.HandlerFunc(s.handleTestLLMConnection)))
 	mux.Handle("GET /api/admin/llm/connections/{cid}/models", s.withSession(http.HandlerFunc(s.handleListLLMModels)))
+	// R1 (RLS plan §6.1): platform staff management — membership of
+	// the platform org, owner-only. /api/platform/orgs, plans,
+	// grants and settings arrive with R2–R5.
+	mux.Handle("GET /api/platform/staff", s.withSession(http.HandlerFunc(s.handleListPlatformStaff)))
+	mux.Handle("POST /api/platform/staff", s.withSession(http.HandlerFunc(s.handleAddPlatformStaff)))
+	mux.Handle("PATCH /api/platform/staff/{userID}", s.withSession(http.HandlerFunc(s.handleSetPlatformStaffRole)))
+	mux.Handle("DELETE /api/platform/staff/{userID}", s.withSession(http.HandlerFunc(s.handleRemovePlatformStaff)))
 	mux.Handle("GET /api/orgs/{orgID}/llm/connections", s.withSession(http.HandlerFunc(s.handleListLLMConnections)))
 	mux.Handle("POST /api/orgs/{orgID}/llm/connections", s.withSession(http.HandlerFunc(s.handleCreateLLMConnection)))
 	mux.Handle("PATCH /api/orgs/{orgID}/llm/connections/{cid}", s.withSession(http.HandlerFunc(s.handleUpdateLLMConnection)))

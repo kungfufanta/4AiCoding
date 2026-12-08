@@ -528,6 +528,8 @@ func TestAgentA32NoToolsModelRunsFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EnsureBootstrap: %v", err)
 	}
+	// R1: platform gate = platform org membership (boot sequence).
+	ensureBootPlatform(t, os.Getenv("PORTAL_TEST_DATABASE_URL"), adminID)
 	srv.PlatformAdminEnabled = true
 	srv.BootstrapAdminID = adminID
 	adminCookies := loginA2Admin(t, srv, "password:"+adminUser)

@@ -16,7 +16,11 @@ import (
 // membership first and answer 404 (never 403) so the existence of a
 // foreign org is not revealed (PORTAL_PLAN 5).
 
-// handleMe answers with the authenticated user and their orgs.
+// handleMe answers with the authenticated user, their orgs and the
+// caller's platform role (RLS plan §6: /me.platform_role drives the
+// SPA's "Nền tảng" menu). The role read is a separate platform-mode
+// transaction; when the platform org is not provisioned (or the
+// lookup fails) it degrades to "" — the SPA just hides the menu.
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	var user tenants.User
 	var orgs []tenants.Org
@@ -33,7 +37,18 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "internal", "could not load profile")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"user": user, "orgs": orgs})
+	platformRole := ""
+	if s.PlatformAdminEnabled {
+		role, err := s.platformRole(r.Context())
+		if err != nil {
+			s.Log.Warn("load platform role for /me failed", slog.Any("error", err))
+		} else {
+			platformRole = role
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"user": user, "orgs": orgs, "platform_role": platformRole,
+	})
 }
 
 // handleCreateOrg creates an org with the caller as owner.

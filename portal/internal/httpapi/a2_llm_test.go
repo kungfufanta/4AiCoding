@@ -36,6 +36,9 @@ func setupA2(t *testing.T) (*Server, *fakeLLMProbe, string) {
 	if err != nil {
 		t.Fatalf("EnsureBootstrap: %v", err)
 	}
+	// R1: the platform gate reads the platform org membership — boot
+	// sequence (main.go): EnsureBootstrap then EnsurePlatformOrg(owner).
+	ensureBootPlatform(t, os.Getenv("PORTAL_TEST_DATABASE_URL"), adminID)
 	srv.PlatformAdminEnabled = true
 	srv.BootstrapAdminID = adminID
 	if os.Getenv("PORTAL_SECRETS_KEY") == "" {
