@@ -247,11 +247,16 @@ func MembershipRole(ctx context.Context, tx pgx.Tx, orgID, userID string) (strin
 	return role, nil
 }
 
-// ListMembers returns the org's members (app.org_id context).
+// ListMembers returns the org's members (app.org_id context). The
+// WHERE org_id is explicit on purpose: memberships_select also has a
+// user_id = ME arm, so since R1 a user who belongs to two orgs (e.g.
+// the bootstrap admin: personal org + platform org) would otherwise
+// see their *other* org's row on this org's Members page.
 func ListMembers(ctx context.Context, tx pgx.Tx) ([]Member, error) {
 	rows, err := tx.Query(ctx, `
                 SELECT m.org_id::text, m.user_id::text, m.role, u.email::text, u.name
                 FROM memberships m JOIN users u ON u.id = m.user_id
+                WHERE m.org_id = NULLIF(current_setting('app.org_id', true), '')::uuid
                 ORDER BY m.created_at, m.user_id`)
 	if err != nil {
 		return nil, fmt.Errorf("list members: %w", err)

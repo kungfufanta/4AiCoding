@@ -250,6 +250,43 @@ func TestR1Case4KindIsImmutable(t *testing.T) {
 	}
 }
 
+// TestR1MembersListScopedToOrg — regression for the preview e2e
+// failure: memberships_select has a user_id = ME arm, so a user with
+// seats in two orgs (the bootstrap admin: personal org + platform org)
+// must not see their *other* org's row on an org's Members page.
+// ListMembers therefore filters explicitly by app.org_id.
+func TestR1MembersListScopedToOrg(t *testing.T) {
+	ctx := context.Background()
+	pool := appPool(t)
+	orgA, _, userA, _ := setupTwoOrgs(t, pool)
+	orgP, ownerP := platformOrg(t, pool)
+
+	// userA gets a second seat in the platform org (like the bootstrap
+	// admin gets from EnsurePlatformOrg).
+	addMember(t, ctx, pool, orgP, ownerP, emailFor("r1-second-seat"), tenants.RoleAdmin)
+
+	var rows int
+	err := WithOrg(WithOrgID(WithUserID(ctx, userA), orgA), pool, orgA, func(tx Tx) error {
+		ms, e := tenants.ListMembers(ctx, tx)
+		if e != nil {
+			return e
+		}
+		for _, m := range ms {
+			if m.OrgID != orgA {
+				t.Errorf("ListMembers returned a row from org %s (want only %s)", m.OrgID, orgA)
+			}
+		}
+		rows = len(ms)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("ListMembers in org context: %v", err)
+	}
+	if rows != 1 {
+		t.Errorf("org A members list = %d rows, want 1 (its own owner)", rows)
+	}
+}
+
 // TestR1PlatformStatusGuarded — status/status_reason/plan_id are
 // platform-managed (orgs_guard): a customer-org owner gets 42501, the
 // platform owner (admin level) may change status. Plan §5.1/§8 L1.
