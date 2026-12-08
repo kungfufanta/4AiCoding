@@ -203,12 +203,19 @@ func CountMyMemberships(ctx context.Context, tx pgx.Tx, userID string) (int, err
 	return n, nil
 }
 
-// ListMyOrgs returns the orgs the user belongs to (RLS does the
-// scoping — see orgs_tenant policy).
+// ListMyOrgs returns the orgs the user belongs to — the /api/me org
+// switcher. The membership JOIN (not RLS alone) is intentional: since
+// 0013 a platform staff member in platform mode would otherwise see
+// every customer org through app_platform_can('read'), which must not
+// leak into the workspace switcher. Platform-wide listing belongs to
+// the /api/platform/* surface (RLS plan §6.1), not to /api/me.
 func ListMyOrgs(ctx context.Context, tx pgx.Tx) ([]Org, error) {
 	rows, err := tx.Query(ctx, `
                 SELECT o.id::text, o.slug, o.name, o.plan_id
-                FROM orgs o ORDER BY o.created_at, o.id`)
+                FROM orgs o
+                JOIN memberships m ON m.org_id = o.id
+                    AND m.user_id = NULLIF(current_setting('app.user_id', true), '')::uuid
+                ORDER BY o.created_at, o.id`)
 	if err != nil {
 		return nil, fmt.Errorf("list orgs: %w", err)
 	}
