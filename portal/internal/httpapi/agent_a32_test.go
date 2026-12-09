@@ -9,7 +9,10 @@
 //	5 MiB output                           ⇒ 16 KiB to the LLM
 //	image without git                      ⇒ succeeded + warning, checkpoint NULL
 //	SECRET_MARKER                          ⇒ never in agent_events
-//	model supports_tools=false             ⇒ 201 + fallback mode (A3.2 review)
+//	model supports_tools=false             ⇒ 201 selectable; the worker
+//	                                         refuses it for agent runs with
+//	                                         a clear Vietnamese message
+//	                                         (issue #110)
 package httpapi
 
 import (
@@ -485,8 +488,8 @@ func TestAgentA32SecretMarkerNeverInEvents(t *testing.T) {
 	var hits int
 	if err := db.WithOrg(context.Background(), srv.Pool, orgID, func(tx db.Tx) error {
 		return tx.QueryRow(context.Background(), `
-			SELECT count(*) FROM agent_events
-			WHERE data::text LIKE '%SECRET_MARKER%'`).Scan(&hits)
+                        SELECT count(*) FROM agent_events
+                        WHERE data::text LIKE '%SECRET_MARKER%'`).Scan(&hits)
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -495,11 +498,13 @@ func TestAgentA32SecretMarkerNeverInEvents(t *testing.T) {
 	}
 }
 
-// TestAgentA32NoToolsModelRunsFallback — the A3.2 review fix: a model
-// declared supports_tools=false is SELECTABLE (no more 400
-// model_no_tools) and the worker runs it in the JSON fallback
-// protocol (no tools field on the wire).
-func TestAgentA32NoToolsModelRunsFallback(t *testing.T) {
+// TestAgentA32NoToolsModelSelectableButRefused — the A3.2 review fix:
+// a model declared supports_tools=false is SELECTABLE (no more 400
+// model_no_tools). Since issue #110 the worker then refuses it for
+// agent runs — it fails fast with llm_error and the Vietnamese chat
+// note instead of a fallback run that silently answers text without
+// doing anything.
+func TestAgentA32NoToolsModelSelectableButRefused(t *testing.T) {
 	srv, sbx, notify := setupA32(t)
 	scripted := llmtest.NewServer(
 		llmtest.Scenario{Chunks: []any{llmtest.TextChunk(
@@ -513,7 +518,7 @@ func TestAgentA32NoToolsModelRunsFallback(t *testing.T) {
 	srv.LLM = &llm.Client{BaseURL: scripted.URL, Model: "glm-4.6", Flavor: "webhub", APIKey: "wh_test"}
 
 	sfx := fmt.Sprint(time.Now().UnixNano())
-	_, alice, aliceCSRF := login(t, srv, "a32-fb-"+sfx, "a32-fb-"+sfx+"@example.test", "Alice")
+	aliceID, alice, aliceCSRF := login(t, srv, "a32-fb-"+sfx, "a32-fb-"+sfx+"@example.test", "Alice")
 	rec := do(t, srv, http.MethodPost, "/api/orgs", `{"name":"A32 FB Org `+sfx+`"}`, alice, aliceCSRF)
 	orgID := extractString(t, rec.Body.String(), "id")
 	sandboxID := seedAgentSandbox(t, srv, orgID, "fb")
@@ -560,38 +565,20 @@ func TestAgentA32NoToolsModelRunsFallback(t *testing.T) {
 	startAgentWorker(t, srv, notify, agent.ConfigSource{Pool: srv.Pool}, sbx.Client())
 	waitForRunStatus(t, srv, orgID, runID, []*http.Cookie{alice, aliceCSRF}, 15*time.Second)
 
+	// Issue #110: a model probed as tool-less cannot drive the agent
+	// loop — the run fails fast with llm_error and the chat note says
+	// so in Vietnamese; nothing reaches the provider.
 	run, _ := resultOf(t, srv, orgID, runID)
-	if run.Status != agent.StatusSucceeded {
-		t.Fatalf("run = %s/%s, want succeeded in fallback mode", run.Status, run.ErrorCode)
+	if run.Status != agent.StatusFailed || run.ErrorCode != agent.ErrLLM {
+		t.Fatalf("run = %s/%s, want failed/llm_error", run.Status, run.ErrorCode)
 	}
-	if _, err := os.Stat(filepath.Join(sbx.Root(sandboxtest.DefaultID), "workspace/app/fb.txt")); err != nil {
-		t.Fatalf("fallback write_file did not land: %v", err)
+	if len(scripted.Requests) != 0 {
+		t.Fatalf("llm requests = %d, want 0 (fail fast)", len(scripted.Requests))
 	}
-
-	// status event records tool_mode=fallback (plan §5: decided once).
-	modes := []string{}
-	for _, e := range eventDatas(t, eventsOf(t, srv, orgID, runID), "status") {
-		if m, has := e["tool_mode"]; has {
-			modes = append(modes, fmt.Sprint(m))
-		}
-	}
-	if len(modes) == 0 || modes[0] != "fallback" {
-		t.Fatalf("tool_mode events = %v, want fallback first", modes)
+	if note := chatNote(t, srv, orgID, aliceID, runID); note != "Model hiện tại không hỗ trợ gọi tool, Agent không chạy được" {
+		t.Fatalf("chat note = %q, want the Vietnamese no-tools message", note)
 	}
 
-	// The wire: NO tools field, the fence protocol IS in the system block.
-	if len(scripted.Requests) != 2 {
-		t.Fatalf("llm requests = %d", len(scripted.Requests))
-	}
-	for i, req := range scripted.Requests {
-		if _, has := req.Body["tools"]; has {
-			t.Fatalf("fallback request %d carries a tools field", i)
-		}
-		raw := string(req.RawBody)
-		if !strings.Contains(raw, "Tool calling protocol") {
-			t.Fatalf("fallback request %d missing the fence protocol", i)
-		}
-	}
 	// The connection key never leaks into the events either.
 	var hits int
 	if err := db.WithOrg(context.Background(), srv.Pool, orgID, func(tx db.Tx) error {

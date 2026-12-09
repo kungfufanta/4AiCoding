@@ -8,9 +8,11 @@
 //	(files_changed, build, preview) → done event.
 //
 // The tool mode (native | fallback JSON) is decided ONCE per run
-// (plan §5): a model declared supports_tools=false starts in fallback
-// mode instead of being rejected, and a provider that 400s on the
-// tools field flips the run to fallback at its first call.
+// (plan §5): a provider that 400s on the tools field flips the run to
+// fallback at its first call, while a model the admin probed as
+// supports_tools=false fails the run outright with a clear message
+// (issue #110) — on a hub that strips the tools field the model just
+// answers text and nothing gets done.
 package agent
 
 import (
@@ -38,6 +40,12 @@ const streamCutNudge = "Your last reply was cut off by the model provider before
 	"(replies are limited to about 30 seconds), so nothing in it was run or saved. " +
 	"Work in small steps: one tool call per reply, and keep each write_file under about 80 lines. " +
 	"Write a large file in parts: write_file the first part, then write_file with \"append\": true for the rest."
+
+// noToolSupportVN is the chat-facing failure for a model the
+// connection's model list probed as tool-less (issue #110): the run
+// cannot do anything, so it says so in Vietnamese instead of
+// replying plain text.
+const noToolSupportVN = "Model hiện tại không hỗ trợ gọi tool, Agent không chạy được"
 
 const noToolNudge = "You did not call any tool, so nothing was created in the sandbox: text in your reply " +
 	"is NOT saved as files. Do the task with the tools — create files with write_file (large files in " +
@@ -196,6 +204,10 @@ type executeRunResult struct {
 	ToolMode string
 	// Err is the internal cause for the log; never leaves the worker.
 	Err error
+	// FailNote, when set on a FAILED run, replaces the generic
+	// "(run failed: <code>)" chat note with a message written for the
+	// user (issue #110). Cancelled runs keep their generic note.
+	FailNote string
 }
 
 // executeRun runs one claimed run to its terminal state: it writes
@@ -265,6 +277,9 @@ func (w *Worker) executeRun(runCtx context.Context, claimed ClaimedRun) (execute
 		note := "(run cancelled)"
 		if res.Status == StatusFailed {
 			note = "(run failed: " + res.ErrorCode + ")"
+			if res.FailNote != "" {
+				note = res.FailNote
+			}
 		}
 		if err := w.Store.SaveSummary(finalCtx, orgID, run.ID,
 			run.ConversationID, run.CreatedByUser, note); err != nil {
@@ -462,14 +477,23 @@ func (w *Worker) loopBody(runCtx context.Context, claimed ClaimedRun, mode *stri
 		{Role: "user", Content: contextBlock(run, ws, prev)},
 	}
 
-	// Tool mode: decided ONCE per run (plan §5). A model the admin
-	// probed as tool-less starts in fallback mode; anything else
-	// starts native and may flip on the provider's first 400.
-	fallback := choice.ToolsKnown && !choice.SupportsTools
-	toolMode := toolModeNative
-	if fallback {
-		toolMode = toolModeFallback
+	// Tool mode: decided ONCE per run (plan §5, amended by issue
+	// #110). A model the admin probed as tool-less (supports_tools=
+	// false in the connection's model list) cannot drive the tool
+	// loop — on a hub that strips the tools field it just answers
+	// text and the run ends "successfully" without having done
+	// anything — so fail the run with a clear Vietnamese message
+	// instead of that silent reply. Anything else starts native and
+	// may flip to the fallback protocol on the provider's first 400
+	// or text-form call.
+	if choice.ToolsKnown && !choice.SupportsTools {
+		toolless := errors.New(noToolSupportVN)
+		res := fail(ErrLLM, toolless)
+		res.FailNote = toolless.Error()
+		return res
 	}
+	fallback := false
+	toolMode := toolModeNative
 	*mode = toolMode
 	if _, aerr := w.Store.AppendEvent(runCtx, orgID, run.ID, "status", map[string]any{
 		"phase": "running", "tool_mode": toolMode,
