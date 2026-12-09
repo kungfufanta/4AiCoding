@@ -57,6 +57,12 @@ type Client struct {
 	APIKey  string
 	Model   string
 	Flavor  string // "webhub" or "generic"
+	// strictTools turns the text-form tool-call salvage off
+	// (parseXMLToolTurn / ErrBadToolBlock): a turn counts as a tool
+	// call only when the provider streamed native tool_calls deltas.
+	// The supports_tools probe sets it — a hub that strips the tools
+	// field must not pass the probe via salvaged text.
+	strictTools bool
 	// Models is the env fallback's model list for the Chat picker
 	// (PORTAL_DEFAULT_LLM_MODELS). DB connections carry their own.
 	Models []string
@@ -254,24 +260,46 @@ func (c *Client) Stream(ctx context.Context, req Request, onDelta func(string) e
 // whether the provider answered, the model it used, the latency, and
 // any error.
 type TestResult struct {
-	OK            bool   `json:"ok"`
-	Model         string `json:"model,omitempty"`
-	Latency       int64  `json:"latency_ms,omitempty"`
-	Reply         string `json:"reply,omitempty"`
-	Error         string `json:"error,omitempty"`
-	SupportsTools bool   `json:"supports_tools,omitempty"`
+	OK      bool   `json:"ok"`
+	Model   string `json:"model,omitempty"`
+	Latency int64  `json:"latency_ms,omitempty"`
+	Reply   string `json:"reply,omitempty"`
+	Error   string `json:"error,omitempty"`
+	// SupportsTools is the streamed tools probe (issue #110): true when
+	// the provider answered the probe with native tool_calls, false
+	// when it answered text only (a stream-only hub that strips the
+	// tools field) or rejected the tools field. nil — the field is
+	// absent on the wire — means the probe could not run (transport
+	// error, non-tools 4xx/5xx): unknown, the caller keeps the stored
+	// flag instead of overwriting it.
+	SupportsTools *bool `json:"supports_tools,omitempty"`
 }
 
+// testPrompt is the one-shot prompt the connection test sends.
+const testPrompt = "Reply with the single word: ok"
+
 // Test sends a one-shot "Reply with the single word: ok" prompt and
-// reports the result. It does NOT stream — a test call should be fast.
-// supports_tools is probed by asking the model to call a no-op tool
-// when protocol = openai; the probe is best-effort (a provider that
-// ignores tool_choice still reports OK on the text reply).
+// reports the result, plus the streamed supports_tools probe (issue
+// #110). Stream-only hubs answer 400 to a non-stream call, so the
+// probe runs over a stream: the webhub flavor skips the doomed
+// non-stream call entirely, and a generic provider falls back to the
+// stream on its first 400. The tools probe is best-effort — a
+// provider that ignores tool_choice still reports OK on the text
+// reply, and a probe that cannot run leaves SupportsTools unset.
 func (c *Client) Test(ctx context.Context, model string) TestResult {
 	start := time.Now()
+	if c.Flavor == "webhub" {
+		// The z.ai sandbox WebHub only accepts stream=true: skip the
+		// doomed non-stream call and send the test prompt streamed.
+		out := c.streamedTest(ctx, model, start)
+		if out.OK {
+			out.SupportsTools = c.probeTools(ctx, model)
+		}
+		return out
+	}
 	body := map[string]any{
 		"model":      model,
-		"messages":   []Message{{Role: "user", Content: "Reply with the single word: ok"}},
+		"messages":   []Message{{Role: "user", Content: testPrompt}},
 		"stream":     false,
 		"max_tokens": 16,
 	}
@@ -285,9 +313,6 @@ func (c *Client) Test(ctx context.Context, model string) TestResult {
 	if c.APIKey != "" {
 		hreq.Header.Set("Authorization", "Bearer "+c.APIKey)
 	}
-	if c.Flavor == "webhub" {
-		hreq.Header.Set("X-WebHub-Memory", "0")
-	}
 	res, err := c.httpClient().Do(hreq)
 	if err != nil {
 		return TestResult{Error: err.Error()}
@@ -295,14 +320,11 @@ func (c *Client) Test(ctx context.Context, model string) TestResult {
 	defer res.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(res.Body, 4<<10))
 	if res.StatusCode == http.StatusBadRequest {
-		// Some hubs (the z.ai sandbox WebHub) only take stream=true and
-		// answer 400 otherwise: retry the same prompt streamed.
-		sc := *c
-		sc.Model = model
-		sc.MaxOutputBytes = 4 << 10
-		reply, serr := sc.Stream(ctx, Request{Messages: []Message{{Role: "user", Content: "Reply with the single word: ok"}}, DisableMemory: true}, func(string) error { return nil })
-		if serr == nil && strings.TrimSpace(reply) != "" {
-			return TestResult{OK: true, Model: model, Latency: time.Since(start).Milliseconds(), Reply: reply}
+		// Some hubs only take stream=true and answer 400 otherwise:
+		// retry the same prompt streamed.
+		if out := c.streamedTest(ctx, model, start); out.OK {
+			out.SupportsTools = c.probeTools(ctx, model)
+			return out
 		}
 	}
 	if res.StatusCode != http.StatusOK {
@@ -323,12 +345,69 @@ func (c *Client) Test(ctx context.Context, model string) TestResult {
 	if len(resp.Choices) > 0 {
 		reply = resp.Choices[0].Message.Content
 	}
-	return TestResult{
+	out := TestResult{
 		OK:      true,
 		Model:   resp.Model,
 		Latency: time.Since(start).Milliseconds(),
 		Reply:   reply,
 	}
+	out.SupportsTools = c.probeTools(ctx, model)
+	return out
+}
+
+// streamedTest sends the test prompt as a stream (stream=true) and
+// collects the content — the path for hubs that 400 a non-stream
+// call (issue #110). An empty TestResult means the stream failed too;
+// the caller then reports the original HTTP error.
+func (c *Client) streamedTest(ctx context.Context, model string, start time.Time) TestResult {
+	sc := *c
+	sc.Model = model
+	sc.MaxOutputBytes = 4 << 10
+	reply, serr := sc.Stream(ctx, Request{
+		Messages:      []Message{{Role: "user", Content: testPrompt}},
+		DisableMemory: true,
+	}, func(string) error { return nil })
+	if serr != nil || strings.TrimSpace(reply) == "" {
+		return TestResult{}
+	}
+	return TestResult{OK: true, Model: model, Latency: time.Since(start).Milliseconds(), Reply: reply}
+}
+
+// probeToolName is the no-op tool the supports_tools probe asks for.
+const probeToolName = "ok_ping"
+
+// probeTools runs the supports_tools probe over ONE streamed request
+// (issue #110): a forced no-op tool, judged strictly on native
+// tool_calls — a hub that strips the tools field makes the model
+// answer in text, and the text-salvage paths stay out of the way so
+// that cannot masquerade as support. true = native tool_calls came
+// back; false = text-only answer, or the provider rejected the tools
+// field outright; nil = the probe could not run (transport error,
+// unrelated 4xx/5xx) — unknown, the caller keeps the stored flag.
+func (c *Client) probeTools(ctx context.Context, model string) *bool {
+	probe := *c
+	probe.Model = model
+	probe.MaxOutputBytes = 8 << 10
+	probe.RetryBackoff = []time.Duration{} // one attempt: best-effort
+	probe.strictTools = true               // no text-salvage turns
+	turn, err := probe.StreamTools(ctx, ToolRequest{
+		Messages: []Msg{{Role: "user", Content: "Call the " + probeToolName + " tool now."}},
+		Tools: []Tool{{
+			Name:        probeToolName,
+			Description: "No-op probe tool: call it exactly once, with no arguments.",
+			Parameters:  json.RawMessage(`{"type":"object","properties":{}}`),
+		}},
+		ForceTool: probeToolName,
+	}, func(string) error { return nil })
+	if err != nil {
+		if errors.Is(err, ErrToolsUnsupported) {
+			no := false // the provider rejected the tools field outright
+			return &no
+		}
+		return nil // unknown
+	}
+	yes := len(turn.ToolCalls) > 0
+	return &yes
 }
 
 // ErrModelsUnsupported means the provider has no GET /models (404):
@@ -585,6 +664,10 @@ type ToolRequest struct {
 	UserID    string
 	SessionID string
 	RequestID string
+	// ForceTool names one tool for tool_choice (instead of "auto"):
+	// the provider must call it, so a probe can tell "the provider
+	// honored the tools field" apart from "the model chose not to".
+	ForceTool string
 	// Fallback switches to the JSON-in-text protocol for models
 	// without native tool calling: the request carries no "tools"
 	// field, the system prompt gains the fence protocol, and the
@@ -695,7 +778,14 @@ func toolRequestBody(c *Client, req ToolRequest) ([]byte, error) {
 			tools = append(tools, wireToolOf(t))
 		}
 		body["tools"] = tools
-		body["tool_choice"] = "auto"
+		if req.ForceTool != "" {
+			body["tool_choice"] = map[string]any{
+				"type":     "function",
+				"function": map[string]any{"name": req.ForceTool},
+			}
+		} else {
+			body["tool_choice"] = "auto"
+		}
 	}
 	if c.Flavor != "webhub" && req.UserID != "" {
 		body["user"] = hubActor(req.UserID)
@@ -956,7 +1046,7 @@ func (c *Client) attemptStreamTools(ctx context.Context, req ToolRequest, raw []
 			})
 		}
 	}
-	if len(turn.ToolCalls) == 0 {
+	if len(turn.ToolCalls) == 0 && !c.strictTools {
 		// Some hubs drop the tools field and the model then writes the
 		// call as text (GLM: <tool name="x"><parameter name="k">v
 		// </parameter></tool>). Salvage it instead of ending the run
